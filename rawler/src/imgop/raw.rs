@@ -151,8 +151,8 @@ pub fn apply_linearization_table(samples: &mut [u16], row_width: usize, table: &
   }
   let table = LookupTable::new_with_bits(table, 16);
   samples.par_chunks_exact_mut(row_width).for_each(|row| {
-    // The generator of the dither stays at 0 for a seed of 0, which shifts all
-    // values of a row that starts with black
+    // The generator of the dither stays at 0 for a seed of 0, so a row that
+    // starts with black would not be dithered
     let mut random = if row.len() >= 2 { LEu32(row.as_bytes(), 0).max(1) } else { 1 };
     row.iter_mut().for_each(|p| {
       *p = table.dither(*p, &mut random);
@@ -222,8 +222,29 @@ mod tests {
     let values = &samples[2..];
     // Spread over half of the distance to the next value, in both directions
     assert!(values.iter().all(|value| value.abs_diff(100 * 257) <= 129), "{:?}", &values[..16]);
+    assert!(
+      values.iter().any(|&v| v < 100 * 257) && values.iter().any(|&v| v > 100 * 257),
+      "expected dithered samples on both sides of center"
+    );
     let mean = values.iter().map(|value| f32::from(*value)).sum::<f32>() / values.len() as f32;
     assert!((mean - f32::from(100 * 257_u16)).abs() < 13.0, "mean is {}", mean);
+  }
+
+  /// A unit-step LinearizationTable leaves samples unchanged without bias or noise,
+  /// and codes past the end of a short table clamp to the final entry.
+  #[test]
+  fn linearization_table_unit_step_is_exact() {
+    let table: Vec<u16> = (0..=4095_u16).collect();
+    let expected: Vec<u16> = (0..=4095_u16).collect();
+    let mut samples = expected.clone();
+    apply_linearization_table(&mut samples, 1024, &table);
+    assert_eq!(samples, expected);
+
+    // Short table: out-of-range codes clamp to the final entry without bias
+    let short: Vec<u16> = (0..=10_u16).collect();
+    let mut rgb_samples = vec![0, 5, 10, 11, 50, 4095];
+    apply_linearization_table(&mut rgb_samples, 6, &short);
+    assert_eq!(rgb_samples, vec![0, 5, 10, 10, 10, 10]);
   }
 
   #[test]

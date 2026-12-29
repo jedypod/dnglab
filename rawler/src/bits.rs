@@ -202,20 +202,19 @@ pub fn LEu16(buf: &[u8], pos: usize) -> u16 {
 
 #[derive(Debug, Clone)]
 pub struct LookupTable {
-  table: Vec<(u16, u16, u16)>,
+  table: Vec<(u16, u16)>,
 }
 
 impl LookupTable {
   pub fn new(table: &[u16]) -> LookupTable {
-    let mut tbl = vec![(0, 0, 0); table.len()];
+    let mut tbl = Vec::with_capacity(table.len());
     for i in 0..table.len() {
       let center = table[i];
       let lower = if i > 0 { table[i - 1] } else { center };
       let upper = if i < (table.len() - 1) { table[i + 1] } else { center };
       // Tables from files may decrease or have steps up to the full range
       let delta = upper.saturating_sub(lower);
-      let base = (center as u32).saturating_sub((delta as u32 + 2) / 4) as u16;
-      tbl[i] = (center, base, delta);
+      tbl.push((center, delta));
     }
     LookupTable { table: tbl }
   }
@@ -232,21 +231,21 @@ impl LookupTable {
     }
   }
 
-  //  pub fn lookup(&self, value: u16) -> u16 {
-  //    let (val, _, _) = self.table[value as usize];
-  //    val
-  //  }
-
   /// Value of the table at `value`, dithered with `rand`. Values beyond the
   /// table use its last entry, an empty table gives 0.
   #[inline(always)]
   pub fn dither(&self, value: u16, rand: &mut u32) -> u16 {
-    let (_, sbase, sdelta) = self.table.get(value as usize).or(self.table.last()).copied().unwrap_or_default();
-    let base = sbase as u32;
-    let delta = sdelta as u32;
-    let pixel = base + ((delta * (*rand & 2047) + 1024) >> 12);
-    *rand = 15700 * (*rand & 65535) + (*rand >> 16);
-    pixel.min(u32::from(u16::MAX)) as u16
+    let (center, delta) = self.table.get(value as usize).or(self.table.last()).copied().unwrap_or_default();
+    let r = *rand;
+    *rand = 15700 * (r & 65535) + (r >> 16);
+    // Uniform dither in (-delta/4, +delta/4) rounded symmetrically around center:
+    // bit 10 picks the sign, bits 0..10 pick an odd numerator in 1..=2047 out of 8192.
+    let mag = ((delta as u32 * (2 * (r & 1023) + 1) + 4096) >> 13) as u16;
+    if r & 1024 != 0 {
+      center.saturating_add(mag)
+    } else {
+      center.saturating_sub(mag)
+    }
   }
 }
 
@@ -393,7 +392,27 @@ mod tests {
       }
     }
     let table = LookupTable::new(&[0, 1, 17]);
-    assert_eq!(table.table, [(0, 0, 1), (1, 0, 17), (17, 13, 16)]);
+    assert_eq!(table.table, [(0, 1), (1, 17), (17, 16)]);
+
+    // Decreasing curve: upper.saturating_sub(lower) clamps delta to 0, returning center exactly
+    let dec = LookupTable::new(&[0, 4095, 100, 50]);
+    assert_eq!(dec.table, [(0, 4095), (4095, 100), (100, 0), (50, 0)]);
+    for (idx, expected) in [(2_u16, 100_u16), (3, 50)] {
+      for r in [0_u32, 511, 1023, 1024, 1535, 2047] {
+        let mut rand = r;
+        assert_eq!(dec.dither(idx, &mut rand), expected);
+      }
+    }
+
+    // Full 65,536-entry identity table leaves every code unchanged
+    let identity: Vec<u16> = (0..=u16::MAX).collect();
+    let id_table = LookupTable::new(&identity);
+    for code in [0_u16, 1, 255, 1024, 32768, 65534, u16::MAX] {
+      for r in [0_u32, 511, 1023, 1024, 1535, 2047] {
+        let mut rand = r;
+        assert_eq!(id_table.dither(code, &mut rand), code);
+      }
+    }
   }
 
   #[test]
@@ -405,5 +424,66 @@ mod tests {
     }
     let mut random = 0;
     assert_eq!(LookupTable::new(&[]).dither(5, &mut random), 0);
+  }
+
+  #[test]
+  fn dither_unit_step_is_exact() {
+    // Flat, half-step and unit-step regions (delta <= 2) must not add bias or noise
+    for values in [&[100, 100, 100][..], &[255, 256, 256], &[255, 256, 257]] {
+      let table = LookupTable::new(values);
+      for r in 0..2048_u32 {
+        let mut rand = r;
+        assert_eq!(table.dither(1, &mut rand), values[1], "values={:?}, r={}", values, r);
+      }
+    }
+  }
+
+  #[test]
+  fn dither_is_unbiased_and_symmetric() {
+    let center: u16 = 32768;
+    let deltas: Vec<u16> = (0..=32).chain([256, 257, 512, 514, 4095, 4096, 4097, 8192, 12288, 65535]).collect();
+    for delta in deltas {
+      let lower = if delta == u16::MAX { 0 } else { center - delta / 2 };
+      let upper = lower + delta;
+      let table = LookupTable::new(&[lower, center, upper]);
+      let max_spread = (delta as u32).div_ceil(4) as u16;
+      let mut sum: i64 = 0;
+      let (mut below, mut equal, mut above) = (0usize, 0usize, 0usize);
+      for k in 0..1024_u32 {
+        let mut r_neg = k;
+        let mut r_pos = k | 1024;
+        let v_neg = table.dither(1, &mut r_neg);
+        let v_pos = table.dither(1, &mut r_pos);
+        let diff_neg = center as i32 - v_neg as i32;
+        let diff_pos = v_pos as i32 - center as i32;
+        assert_eq!(diff_neg, diff_pos, "asymmetric at delta={}, k={}", delta, k);
+        assert!(v_neg.abs_diff(center) <= max_spread, "delta={}, v_neg={}", delta, v_neg);
+        assert!(v_pos.abs_diff(center) <= max_spread, "delta={}, v_pos={}", delta, v_pos);
+        for v in [v_neg, v_pos] {
+          match v.cmp(&center) {
+            std::cmp::Ordering::Less => below += 1,
+            std::cmp::Ordering::Equal => equal += 1,
+            std::cmp::Ordering::Greater => above += 1,
+          }
+        }
+        sum += i64::from(v_neg) + i64::from(v_pos);
+      }
+      assert_eq!(sum, 2048 * i64::from(center), "non-zero bias at delta={}", delta);
+      if delta == 4 {
+        assert_eq!((below, equal, above), (512, 1024, 512), "unexpected delta=4 distribution");
+      } else if delta >= 4 {
+        assert!(below > 0 && above > 0, "expected active dithering on both sides at delta={}", delta);
+      }
+    }
+  }
+
+  #[test]
+  fn dither_clamps_near_zero() {
+    let table = LookupTable::new(&[0, 100]);
+    for r in 0..2048_u32 {
+      let mut rand = r;
+      let v = table.dither(0, &mut rand);
+      assert!(v <= 25, "expected <= 25 at r={}, got {}", r, v);
+    }
   }
 }
