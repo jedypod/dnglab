@@ -204,6 +204,46 @@ impl BlackLevel {
       .fold(f32::NEG_INFINITY, f32::max)
   }
 
+  /// Minimum black level of `sample` in the ActiveArea at `active_area`
+  ///
+  /// It is the minimum of the pattern values plus the smallest differences of
+  /// the columns and rows with the same position in the pattern.
+  pub fn min_level(&self, sample: usize, active_area: Rect) -> f32 {
+    let rows = self.height.min(active_area.d.h);
+    let cols = self.width.min(active_area.d.w);
+    if rows == 0 || cols == 0 || self.cpp == 0 || sample >= self.cpp {
+      return 0.0;
+    }
+    // Smallest difference for each position of the pattern, relative to the ActiveArea
+    let min_deltas = |deltas: &[SRational], period: usize, limit: usize| {
+      let mut min: Vec<Option<f32>> = vec![None; period];
+      for (i, delta) in deltas.iter().take(limit).enumerate() {
+        if delta.d == 0 {
+          continue;
+        }
+        let v = delta.as_f32();
+        if !v.is_finite() {
+          continue;
+        }
+        let min = &mut min[i % period];
+        *min = Some(min.map_or(v, |m| m.min(v)));
+      }
+      min.into_iter().map(|m| m.unwrap_or(0.0)).collect_vec()
+    };
+    let min_h = min_deltas(&self.delta_h, self.width, active_area.d.w);
+    let min_v = min_deltas(&self.delta_v, self.height, active_area.d.h);
+    let (x, y) = (active_area.p.x, active_area.p.y);
+    let result = (0..rows)
+      .cartesian_product(0..cols)
+      .filter_map(|(row, col)| {
+        // Match addition order of `level()` (`pattern + delta_h + delta_v`).
+        let v = (self.pattern_level(y + row, x + col, sample) + min_h[col]) + min_v[row];
+        v.is_finite().then_some(v)
+      })
+      .fold(f32::INFINITY, f32::min);
+    if result.is_finite() { result } else { 0.0 }
+  }
+
   /// All black levels and differences are zero
   pub fn is_zero(&self) -> bool {
     self.levels.iter().all(|x| x.n == 0) && self.delta_h.iter().chain(&self.delta_v).all(|x| x.n == 0)
@@ -739,6 +779,45 @@ mod tests {
     assert!(check_masked_areas(&[Rect::new(Point::new(15, 0), Dim2::new(2, 2))], dim, active_area).is_err());
     assert!(check_masked_areas(&[Rect::new(Point::new(2, 0), Dim2::new(12, 3))], dim, active_area).is_err());
     assert!(check_masked_areas(&[top, Rect::new(Point::new(0, 1), Dim2::new(3, 1))], dim, active_area).is_err());
+  }
+
+  #[test]
+  fn min_level_pairs_deltas_by_pattern_phase_and_active_area() {
+    // 2x2 pattern: row 0 = [260, 250], row 1 = [258, 256]
+    // With ActiveArea origin (1, 0), pattern phase (row=0, col=0) of the ActiveArea
+    // reads pattern(0, 1) = 250, and phase (row=0, col=1) reads pattern(0, 0) = 260.
+    // Give phase col=1 (pattern 260) a -8 delta and phase col=0 (pattern 250) a +2 delta.
+    // An independent min(pattern) + min(delta_h) would wrongly yield 250 - 8 = 242,
+    // whereas phase-aware min_level yields min(250 + 2, 260 - 8, 256 + 2, 258 - 8) = 250.
+    let black = BlackLevel::new(&[260_u16, 250, 258, 256], 2, 2, 1).with_deltas(srationals(&[2, -8, 4, -4]), srationals(&[0, 0, 0, 0]));
+    let active_area = Rect::new(Point::new(1, 0), Dim2::new(4, 4));
+    assert_eq!(black.min_level(0, active_area), 250.0);
+
+    // Negative delta outlier on a matching phase is reflected accurately.
+    let outlier = BlackLevel::new(&[256_u16, 256, 256, 256], 2, 2, 1).with_deltas(srationals(&[0, 0, -40, 0]), srationals(&[0, 0]));
+    assert_eq!(outlier.min_level(0, Rect::new(Point::zero(), Dim2::new(4, 2))), 216.0);
+
+    // ActiveArea smaller than the repeating pattern must ignore out-of-area positions.
+    let small_pat = BlackLevel::new(&[256_u16, 128, 64, 32], 2, 2, 1);
+    assert_eq!(small_pat.min_level(0, Rect::new(Point::zero(), Dim2::new(1, 1))), 256.0);
+    assert_eq!(small_pat.min_level(0, Rect::new(Point::new(1, 0), Dim2::new(1, 1))), 128.0);
+    assert_eq!(small_pat.min_level(0, Rect::new(Point::new(0, 1), Dim2::new(1, 1))), 64.0);
+
+    // Exhaustive agreement with explicit min of `level()` over a shifted ActiveArea with both deltas.
+    let pat = BlackLevel::new(&[260_u16, 250, 258, 256], 2, 2, 1).with_deltas(
+      vec![SRational::new(-99, 100), SRational::new(50, 100), SRational::new(-25, 100)],
+      vec![SRational::new(99, 100), SRational::new(-40, 100), SRational::new(10, 100)],
+    );
+    let rect = Rect::new(Point::new(1, 1), Dim2::new(3, 3));
+    let expected_min = (rect.p.y..rect.p.y + rect.d.h)
+      .cartesian_product(rect.p.x..rect.p.x + rect.d.w)
+      .map(|(r, c)| pat.level(r, c, 0, rect))
+      .fold(f32::INFINITY, f32::min);
+    assert_eq!(pat.min_level(0, rect), expected_min);
+
+    // Fractional rational black levels are preserved without truncation.
+    let frac = BlackLevel::new(&[Rational::new(8189, 2)], 1, 1, 1);
+    assert!((frac.min_level(0, Rect::new(Point::zero(), Dim2::new(2, 2))) - 4094.5).abs() < 1e-6);
   }
 
   #[test]

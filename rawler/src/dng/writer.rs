@@ -1070,8 +1070,164 @@ fn to_lossy_8bit(rawimage: &mut RawImage) -> Result<()> {
   Ok(())
 }
 
-/// Slope at the origin of the encoding curve for 16 bit lossy JPEG XL data
-const JXL_LOSSY_CURVE_SLOPE: f64 = 1.0 / 16.0;
+/// Maximum display-linear pedestal reserved below optical black for 16 bit
+/// lossy JPEG XL encoding.
+///
+/// Keeping optical black at a small positive display-linear value (~0.128 in
+/// sRGB, vs ~0.351 when black is ignored) preserves below-black sensor read
+/// noise with a C1-continuous slope across black while keeping real shadows
+/// in the dark region where libjxl's XYB/Butteraugli model allocates fine
+/// precision.
+const JXL_LOSSY_BLACK_PEDESTAL: f64 = 0.015;
+
+/// Maximum positive BaselineExposure shift (in EV) applied by the lossy
+/// JPEG XL shaper.
+const JXL_LOSSY_MAX_EXPOSURE_EV: f64 = 3.5;
+
+/// Maximum combined linear gain (exposure * super-white ratio) of the lossy
+/// JPEG XL shaper, keeping at least approximately 10.7 bits of code allocation
+/// in the top highlight stop before compression.
+const JXL_LOSSY_MAX_GAIN: f64 = 16.0;
+
+/// IEC 61966-2-1 sRGB EOTF (`y` in `[0, 1]` -> linear light in `[0, 1]`)
+fn srgb_to_linear(y: f64) -> f64 {
+  let y = y.clamp(0.0, 1.0);
+  if y <= 0.04045 { y / 12.92 } else { ((y + 0.055) / 1.055).powf(2.4) }
+}
+
+/// IEC 61966-2-1 sRGB OETF (linear light in `[0, 1]` -> `y` in `[0, 1]`)
+fn linear_to_srgb(l: f64) -> f64 {
+  let l = l.clamp(0.0, 1.0);
+  if l <= 0.0031308 { 12.92 * l } else { 1.055 * l.powf(1.0 / 2.4) - 0.055 }
+}
+
+/// Black-level- and exposure-aware C1-continuous piecewise hyperbolic shaper
+/// into display-linear light, composed with sRGB to match libjxl's
+/// `JXL_TRANSFER_FUNCTION_SRGB` -> XYB pipeline.
+struct JxlLossyShaper {
+  black: f64,
+  ceiling: f64,
+  span: f64,
+  gain: f64,
+  pedestal: f64,
+  below_a: f64,
+}
+
+impl JxlLossyShaper {
+  fn from_image(rawimage: &RawImage, ceiling: u32) -> Self {
+    let d = ceiling as f64;
+    let active_area = rawimage
+      .active_area
+      .unwrap_or_else(|| Rect::new(Point::new(0, 0), Dim2::new(rawimage.width, rawimage.height)));
+    let b_min = (0..rawimage.blacklevel.cpp)
+      .map(|s| f64::from(rawimage.blacklevel.min_level(s, active_area)))
+      .filter(|v| v.is_finite())
+      .fold(f64::INFINITY, f64::min);
+    let mut b = if b_min.is_finite() { b_min.floor().clamp(0.0, d) } else { 0.0 };
+    // Fall back to pure sRGB (b = 0) for pathological black levels above half
+    // the ceiling (including near-ceiling fractional levels like 4094.5/4095),
+    // which would otherwise crush the below-black range into too few codes.
+    if d - b < 1.0 || b > d * 0.5 {
+      b = 0.0;
+    }
+    let span = (d - b).max(1.0);
+
+    let ev = if rawimage.colorimetric_reference.is_output_referred() {
+      0.0
+    } else {
+      let base_ev = rawimage.baseline_exposure.filter(|r| r.d != 0).map_or(0.0, |r| f64::from(r.as_f32()));
+      let offset_ev = rawimage.baseline_exposure_offset().map_or(0.0, f64::from);
+      let sum = base_ev + offset_ev;
+      if sum.is_finite() { sum.clamp(0.0, JXL_LOSSY_MAX_EXPOSURE_EV) } else { 0.0 }
+    };
+
+    let white = rawimage.whitelevel.0.iter().copied().max().unwrap_or(0) as f64;
+    let w_eff = white.clamp(b + 1.0, d.max(b + 1.0));
+    let superwhite_ratio = span / (w_eff - b);
+    let gain = (2.0_f64.powf(ev) * superwhite_ratio).clamp(1.0, JXL_LOSSY_MAX_GAIN);
+
+    let pedestal = if b > 0.0 {
+      JXL_LOSSY_BLACK_PEDESTAL.min((gain * b) / (span + gain * b))
+    } else {
+      0.0
+    };
+    let below_a = if pedestal > 0.0 {
+      (((1.0 - pedestal) * gain * b) / (span * pedestal)).max(1.0)
+    } else {
+      1.0
+    };
+
+    Self {
+      black: b,
+      ceiling: d,
+      span,
+      gain,
+      pedestal,
+      below_a,
+    }
+  }
+
+  /// Map linear sensor DN in `[0, ceiling]` to display-linear `L` in `[0, 1]`
+  fn forward_linear(&self, dn: f64) -> f64 {
+    let dn = dn.clamp(0.0, self.ceiling);
+    if dn >= self.black {
+      let x = (dn - self.black) / self.span;
+      self.pedestal + (1.0 - self.pedestal) * (self.gain * x) / (1.0 + (self.gain - 1.0) * x)
+    } else if self.black > 0.0 {
+      let u = (self.black - dn) / self.black;
+      (self.pedestal * (1.0 - u)) / (1.0 + (self.below_a - 1.0) * u)
+    } else {
+      0.0
+    }
+  }
+
+  /// Map display-linear `L` in `[0, 1]` back to linear sensor DN in `[0, ceiling]`
+  fn inverse_dn(&self, l: f64) -> f64 {
+    let l = l.clamp(0.0, 1.0);
+    if l >= self.pedestal {
+      let denom = 1.0 - self.pedestal;
+      let t = if denom > 0.0 { ((l - self.pedestal) / denom).clamp(0.0, 1.0) } else { 0.0 };
+      let x = t / (self.gain - (self.gain - 1.0) * t);
+      self.black + self.span * x
+    } else if self.black > 0.0 && self.pedestal > 0.0 {
+      let u = (self.pedestal - l) / (self.pedestal + (self.below_a - 1.0) * l);
+      self.black * (1.0 - u)
+    } else {
+      0.0
+    }
+  }
+
+  /// Build the 65536-entry inverse `LinearizationTable`
+  fn build_linearization_table(&self) -> Vec<u16> {
+    let d_u16 = self.ceiling as u16;
+    let mut codes: Vec<u16> = (0..=u16::MAX)
+      .map(|c| {
+        let y = c as f64 / u16::MAX as f64;
+        let l = srgb_to_linear(y);
+        self.inverse_dn(l).round().clamp(0.0, self.ceiling) as u16
+      })
+      .collect();
+    codes[0] = 0;
+    codes[u16::MAX as usize] = d_u16;
+    codes
+  }
+
+  /// Map a linear sensor DN to a well-centered 16 bit encoded value
+  fn encode_dn(&self, lin: u16, codes: &[u16]) -> u16 {
+    let y = linear_to_srgb(self.forward_linear(f64::from(lin)));
+    let c0 = (y * u16::MAX as f64).round().clamp(0.0, u16::MAX as f64) as u16;
+    let mut best = c0;
+    let mut best_err = codes[c0 as usize].abs_diff(lin);
+    for cand in [c0.saturating_sub(1), c0.saturating_add(1)] {
+      let err = codes[cand as usize].abs_diff(lin);
+      if err < best_err {
+        best = cand;
+        best_err = err;
+      }
+    }
+    best
+  }
+}
 
 /// Interleave factors (rows, columns) for JPEG XL compression of CFA data
 ///
@@ -1102,10 +1258,13 @@ fn jxl_tile_size(len: usize) -> usize {
 
 /// Encode integer data for lossy JPEG XL compression
 ///
-/// The linear values (after an existing LinearizationTable) are encoded to 16 bit
-/// codes by x = s·y + (1−s)·y³. The new
-/// LinearizationTable maps the codes back to the linear values, so black and white
-/// levels keep their units and values below the black level are kept.
+/// The linear values (after an existing LinearizationTable) are mapped through a
+/// black-level- and exposure-aware C1-continuous piecewise hyperbolic curve into
+/// display-linear light, then sRGB-encoded to 16 bit codes so libjxl's
+/// `JXL_TRANSFER_FUNCTION_SRGB` -> XYB pipeline sees true display-linear
+/// luminance. The new LinearizationTable maps the 16 bit codes back to the
+/// original linear units, so black and white levels keep their units and values
+/// below the black level are preserved.
 fn to_jxl_lossy_16bit(rawimage: &mut RawImage) {
   let table = rawimage.linearization_table.take();
   let RawImageData::Integer(data) = &rawimage.data else {
@@ -1121,19 +1280,16 @@ fn to_jxl_lossy_16bit(rawimage: &mut RawImage) {
   let max_input = data.par_iter().copied().max().unwrap_or(0);
   let max_linear = (0..=max_input).map(linear).max().unwrap_or(0) as u32;
   let white = rawimage.whitelevel.0.iter().copied().max().unwrap_or(0);
-  let d = white.max(max_linear).min(u16::MAX as u32) as f64;
-  let s = JXL_LOSSY_CURVE_SLOPE;
-  let codes: Vec<u16> = (0..=u16::MAX)
-    .map(|c| {
-      let y = c as f64 / u16::MAX as f64;
-      (d * (s * y + (1.0 - s) * y.powi(3))).round() as u16
-    })
-    .collect();
-  // Decision levels between adjacent codes, so each value gets the nearest code
-  let levels: Vec<f64> = codes.windows(2).map(|pair| (pair[0] as f64 + pair[1] as f64) / 2.0).collect();
-  let lut: Vec<u16> = (0..=max_input)
-    .map(|v| levels.partition_point(|level| *level < linear(v) as f64) as u16)
-    .collect();
+  let ceiling = white.max(max_linear).min(u16::MAX as u32);
+  if ceiling == 0 {
+    rawimage.data = RawImageData::Integer(vec![0; data.len()]);
+    rawimage.linearization_table = Some(vec![0; 65536]);
+    rawimage.bps = 16;
+    return;
+  }
+  let shaper = JxlLossyShaper::from_image(rawimage, ceiling);
+  let codes = shaper.build_linearization_table();
+  let lut: Vec<u16> = (0..=max_input).map(|v| shaper.encode_dn(linear(v), &codes)).collect();
   rawimage.data = RawImageData::Integer(data.par_iter().map(|v| lut[*v as usize]).collect());
   rawimage.linearization_table = Some(codes);
   rawimage.bps = 16;
@@ -2726,6 +2882,256 @@ mod tests {
     // CFA data needs ColumnInterleaveFactor
     assert!(write_jxl(&cfa, JxlParams::default(), DNG_VERSION_V1_7).is_err());
     assert!(write_jxl(&cfa, JxlParams::default(), DNG_VERSION_V1_7_1).is_ok());
+    Ok(())
+  }
+
+  #[test]
+  fn jxl_lossy_shaper_curve_invariants_and_edge_cases() {
+    // 14-bit Sigma-like fixture: B=1024, W=16383, BaselineExposure=+3.0 EV
+    let mut img = synthetic_cfa("RGGB", "RGB", 16, 16, |x, y| (1024 + (x + y) * 10) as u16);
+    img.blacklevel = BlackLevel::new(&[1024_u32], 1, 1, 1);
+    img.whitelevel = WhiteLevel::new(vec![16383]);
+    img.baseline_exposure = Some(SRational::new(3, 1));
+
+    let shaper = JxlLossyShaper::from_image(&img, 16383);
+    assert_eq!(shaper.black, 1024.0);
+    assert!((shaper.gain - 8.0).abs() < 1e-12);
+    assert!((shaper.pedestal - JXL_LOSSY_BLACK_PEDESTAL).abs() < 1e-12);
+
+    // Analytic bijectivity to f64 precision across the entire [0, D] range
+    for dn in [0.0, 100.0, 1014.0, 1024.0, 1034.0, 1370.0, 3789.0, 16383.0] {
+      let l = shaper.forward_linear(dn);
+      let back = shaper.inverse_dn(l);
+      assert!((back - dn).abs() < 1e-9, "roundtrip dn={dn}: back={back}");
+    }
+
+    // C1 slope continuity at BlackLevel
+    let eps = 1e-4;
+    let slope_lo = (shaper.forward_linear(1024.0) - shaper.forward_linear(1024.0 - eps)) / eps;
+    let slope_hi = (shaper.forward_linear(1024.0 + eps) - shaper.forward_linear(1024.0)) / eps;
+    assert!((slope_lo - slope_hi).abs() / slope_hi < 1e-4, "slope_lo={slope_lo}, slope_hi={slope_hi}");
+
+    let codes = shaper.build_linearization_table();
+    assert_eq!(codes.len(), 65536);
+    assert_eq!(codes[0], 0);
+    assert_eq!(codes[65535], 16383);
+    // Monotonically non-decreasing across all 65536 entries
+    for pair in codes.windows(2) {
+      assert!(pair[1] >= pair[0], "non-monotonic table: {:?}", pair);
+    }
+    // Forward LUT is monotonically non-decreasing, hits exact table entries in shadows,
+    // and stays well-centered on multi-code plateaus (not stuck at left edge).
+    let mut prev_code = 0u16;
+    for dn in 0..=16383u16 {
+      let c = shaper.encode_dn(dn, &codes);
+      assert!(c >= prev_code, "non-monotonic encode at dn={dn}: {c} < {prev_code}");
+      prev_code = c;
+      if (1000..=2000).contains(&dn) {
+        assert_eq!(codes[c as usize], dn, "shadow dn={dn} missed");
+      }
+    }
+    let c_black = shaper.encode_dn(1024, &codes);
+    let left_edge = codes.partition_point(|&v| v < 1024) as u16;
+    let right_edge = (codes.partition_point(|&v| v <= 1024) - 1) as u16;
+    let mid = left_edge.midpoint(right_edge);
+    assert!(
+      c_black.abs_diff(mid) <= 4 && c_black > left_edge + 20,
+      "c_black={c_black} not centered in [{left_edge}, {right_edge}] (mid={mid})"
+    );
+
+    // Zero black & zero exposure reduces to pure sRGB (L = dn / D)
+    let mut srgb_img = synthetic_linear_u16(3, 8, 8);
+    srgb_img.blacklevel = BlackLevel::zero(1, 1, 3);
+    srgb_img.whitelevel = WhiteLevel::new(vec![4095; 3]);
+    let srgb_shaper = JxlLossyShaper::from_image(&srgb_img, 4095);
+    assert_eq!(srgb_shaper.black, 0.0);
+    assert_eq!(srgb_shaper.pedestal, 0.0);
+    assert_eq!(srgb_shaper.gain, 1.0);
+    assert!((srgb_shaper.forward_linear(2047.5) - 0.5).abs() < 1e-12);
+
+    // Output-referred DNG ignores BaselineExposure
+    let mut out_ref = img.clone();
+    out_ref.colorimetric_reference = ColorimetricReference::OutputReferred;
+    let out_shaper = JxlLossyShaper::from_image(&out_ref, 16383);
+    assert_eq!(out_shaper.gain, 1.0);
+
+    // Fractional near-ceiling black level (B=4094.5, D=4095) falls back cleanly to b=0
+    // without crushing the below-black range.
+    let mut frac = synthetic_cfa("RGGB", "RGB", 8, 8, |x, _| {
+      if x == 0 {
+        0
+      } else if x == 1 {
+        1954
+      } else {
+        4095
+      }
+    });
+    frac.blacklevel = BlackLevel::new(&[Rational::new(8189, 2)], 1, 1, 1);
+    frac.whitelevel = WhiteLevel::new(vec![4095]);
+    to_jxl_lossy_16bit(&mut frac);
+    let frac_table = frac.linearization_table.as_ref().unwrap();
+    assert_eq!(frac_table.len(), 65536);
+    assert_eq!(frac_table[0], 0);
+    assert_eq!(frac_table[65535], 4095);
+    let frac_px = integers(&frac.data);
+    assert_eq!(frac_table[frac_px[0] as usize], 0);
+    assert!(
+      frac_table[frac_px[1] as usize].abs_diff(1954) <= 1,
+      "mid DN crushed: {}",
+      frac_table[frac_px[1] as usize]
+    );
+    assert_eq!(frac_table[frac_px[2] as usize], 4095);
+
+    let mut inv = synthetic_cfa("RGGB", "RGB", 8, 8, |_, _| 4095);
+    inv.blacklevel = BlackLevel::new(&[5000_u32], 1, 1, 1);
+    inv.whitelevel = WhiteLevel::new(vec![4095]);
+    to_jxl_lossy_16bit(&mut inv);
+    assert_eq!(inv.linearization_table.as_ref().map(Vec::len), Some(65536));
+
+    let mut zero = synthetic_cfa("RGGB", "RGB", 8, 8, |_, _| 0);
+    zero.blacklevel = BlackLevel::zero(1, 1, 1);
+    zero.whitelevel = WhiteLevel::new(vec![0]);
+    to_jxl_lossy_16bit(&mut zero);
+    assert_eq!(zero.linearization_table.as_ref().map(Vec::len), Some(65536));
+
+    // Profile BaselineExposureOffset, exposure cancellation, 3.5 EV clamp, and 16x combined cap
+    let mut prof_img = img.clone();
+    prof_img.baseline_exposure = Some(SRational::new(2, 1));
+    let prof = crate::camera_profile::CameraProfile {
+      baseline_exposure_offset: Some(1.0),
+      ..Default::default()
+    };
+    prof_img.camera_profiles = vec![prof];
+    let prof_shaper = JxlLossyShaper::from_image(&prof_img, 16383);
+    assert!(
+      (prof_shaper.gain - 8.0).abs() < 1e-9,
+      "2.0 + 1.0 EV should yield 8x gain, got {}",
+      prof_shaper.gain
+    );
+
+    // Exposure cancellation (+2.0 + -2.0 = 0 EV -> gain 1.0)
+    prof_img.camera_profiles[0].baseline_exposure_offset = Some(-2.0);
+    let cancel_shaper = JxlLossyShaper::from_image(&prof_img, 16383);
+    assert!(
+      (cancel_shaper.gain - 1.0).abs() < 1e-9,
+      "cancelled exposure should yield 1x gain, got {}",
+      cancel_shaper.gain
+    );
+
+    // 3.5 EV upper clamp
+    prof_img.baseline_exposure = Some(SRational::new(5, 1));
+    prof_img.camera_profiles.clear();
+    let clamped_shaper = JxlLossyShaper::from_image(&prof_img, 16383);
+    assert!((clamped_shaper.gain - 2.0_f64.powf(3.5)).abs() < 1e-9);
+
+    // 16x combined cap (+3.0 EV * 4x superwhite -> clamped to 16.0)
+    let mut cap_img = synthetic_cfa("RGGB", "RGB", 8, 8, |x, y| if x == 0 && y == 0 { 16000 } else { 1000 });
+    cap_img.blacklevel = BlackLevel::new(&[256_u32], 1, 1, 1);
+    cap_img.whitelevel = WhiteLevel::new(vec![4095]);
+    cap_img.baseline_exposure = Some(SRational::new(3, 1));
+    let cap_shaper = JxlLossyShaper::from_image(&cap_img, 16000);
+    assert!((cap_shaper.gain - JXL_LOSSY_MAX_GAIN).abs() < 1e-9);
+
+    // Three-plane LinearRaw with distinct per-plane black/white levels, existing LinearizationTable,
+    // and a super-white sample, exercised end-to-end through `to_jxl_lossy_16bit()`.
+    let mut lin3 = synthetic_linear_u16(3, 8, 8);
+    lin3.blacklevel = BlackLevel::new(&[200_u32, 256, 300], 1, 1, 3);
+    lin3.whitelevel = WhiteLevel::new(vec![4000, 4095, 3900]);
+    let mut src_table: Vec<u16> = (0..=4095_u16).collect();
+    src_table[4095] = 16000; // super-white through existing LUT
+    lin3.linearization_table = Some(src_table);
+    let mut px3 = vec![1000_u16; 8 * 8 * 3];
+    px3[0] = 0;
+    px3[1] = 200;
+    px3[2] = 4095; // maps to 16000 via src_table
+    lin3.data = RawImageData::Integer(px3);
+    to_jxl_lossy_16bit(&mut lin3);
+    let t3 = lin3.linearization_table.as_ref().unwrap();
+    let enc3 = integers(&lin3.data);
+    assert_eq!(t3[0], 0);
+    assert_eq!(t3[65535], 16000);
+    assert_eq!(t3[enc3[0] as usize], 0);
+    assert_eq!(t3[enc3[1] as usize], 200);
+    assert_eq!(t3[enc3[2] as usize], 16000);
+    assert_eq!(t3[enc3[3] as usize], 1000);
+  }
+
+  #[test]
+  fn jxl_lossy_high_black_and_positive_exposure_preserves_shadows_and_black_floor() -> TestResult {
+    if !jpegxl::libjxl_available_for_tests() {
+      return Ok(());
+    }
+    // Synthetic 14-bit CFA matching Sigma fp geometry: B=1024, W=16383, +3.0 EV.
+    // Top half: smooth shadow ramps spanning -5 EV to -2 EV below middle grey (1035..=1110 DN).
+    // Bottom half: zero-mean uniform read noise centered on optical black (1024 ± 8 DN).
+    let (w, h) = (128usize, 128usize);
+    let mut rawimage = synthetic_cfa("RGGB", "RGB", w, h, |x, y| {
+      if y < h / 2 {
+        // Smooth horizontal gradient from -5 EV (1035 DN) to -2 EV (1110 DN)
+        let t = x as f64 / (w - 1) as f64;
+        (1035.0 + t * 75.0).round() as u16
+      } else {
+        // Zero-mean symmetric noise around B=1024 (±8 DN)
+        let hash = ((x as u32).wrapping_mul(374761393) ^ (y as u32).wrapping_mul(668265263)).wrapping_mul(1274126177);
+        let u = ((hash >> 24) as i32) - 128; // roughly [-128, 127]
+        let delta = (u * 8) / 128;
+        (1024 + delta) as u16
+      }
+    });
+    rawimage.blacklevel = BlackLevel::new(&[1024_u32], 1, 1, 1);
+    rawimage.whitelevel = WhiteLevel::new(vec![16383]);
+    rawimage.baseline_exposure = Some(SRational::new(3, 1));
+
+    let params = JxlParams {
+      distance: 0.5,
+      effort: 3,
+      decode_speed: 4,
+    };
+    let data = write_jxl(&rawimage, params, DNG_VERSION_V1_7_1)?;
+    let decoded = decode_dng(&data)?;
+    let table = decoded.linearization_table.as_ref().ok_or("LinearizationTable missing")?;
+    assert_eq!(table.len(), 65536);
+
+    // Exact LinearizationTable lookup before black subtraction (no apply_scaling dithering)
+    let orig_px = integers(&rawimage.data);
+    let dec_px = integers(&decoded.data);
+    let dec_w = decoded.width;
+
+    // Shadow RMSE in EV across top half (-5..-2 EV)
+    let mut sq_ev = 0.0_f64;
+    let mut n_shadow = 0usize;
+    for y in 4..(h / 2 - 4) {
+      for x in 4..(w - 4) {
+        let orig_dn = f64::from(orig_px[y * w + x]) - 1024.0;
+        let dec_dn = (f64::from(table[dec_px[y * dec_w + x] as usize]) - 1024.0).max(0.5);
+        let ev_err = (dec_dn / orig_dn).log2();
+        sq_ev += ev_err * ev_err;
+        n_shadow += 1;
+      }
+    }
+    let shadow_rmse_ev = (sq_ev / n_shadow as f64).sqrt();
+    assert!(shadow_rmse_ev < 0.06, "shadow RMSE too large at distance 0.5: {shadow_rmse_ev:.4} EV");
+
+    // Two-sided signed mean bias and below-black read-noise retention on the dark patch
+    let mut sum_diff = 0.0_f64;
+    let mut dec_dark = Vec::new();
+    for y in (h / 2 + 4)..(h - 4) {
+      for x in 4..(w - 4) {
+        let orig_dn = f64::from(orig_px[y * w + x]);
+        let dec_dn = f64::from(table[dec_px[y * dec_w + x] as usize]);
+        sum_diff += dec_dn - orig_dn;
+        dec_dark.push(dec_dn);
+      }
+    }
+    let n_dark = dec_dark.len();
+    let signed_bias = sum_diff / n_dark as f64;
+    assert!(signed_bias.abs() < 1.0, "dark-patch signed mean bias exceeds 1.0 DN: {signed_bias:+.4} DN");
+    let below_black_count = dec_dark.iter().filter(|&&v| v < 1024.0).count();
+    let above_black_count = dec_dark.iter().filter(|&&v| v > 1024.0).count();
+    assert!(
+      below_black_count > n_dark / 10 && above_black_count > n_dark / 10,
+      "dark noise was flattened/clipped: below={below_black_count}, above={above_black_count}, n={n_dark}"
+    );
     Ok(())
   }
 
